@@ -3,6 +3,7 @@ package singleton
 import (
 	"fmt"
 	"log"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,10 +37,39 @@ var (
 	alertEventSequence            atomic.Uint64
 )
 
+// cycleTransferStatsMu guards the maps inside AlertsCycleTransferStatsStore
+// entries. The alert evaluator writes them and the public /service endpoint
+// reads them, and both hold AlertsLock for reading only, so AlertsLock does not
+// keep them apart. Go aborts the whole process on a concurrent map read and
+// write. Always taken after AlertsLock.
+var cycleTransferStatsMu sync.Mutex
+
+// CopyCycleTransferStats returns a copy of the cycle transfer statistics that
+// shares no map with the store and is safe to read and filter without a lock.
+func CopyCycleTransferStats() map[uint64]model.CycleTransferStats {
+	AlertsLock.RLock()
+	defer AlertsLock.RUnlock()
+	cycleTransferStatsMu.Lock()
+	defer cycleTransferStatsMu.Unlock()
+
+	copied := make(map[uint64]model.CycleTransferStats, len(AlertsCycleTransferStatsStore))
+	for alertID, stats := range AlertsCycleTransferStatsStore {
+		if stats == nil {
+			continue
+		}
+		statsCopy := *stats
+		statsCopy.ServerName = maps.Clone(stats.ServerName)
+		statsCopy.Transfer = maps.Clone(stats.Transfer)
+		statsCopy.NextUpdate = maps.Clone(stats.NextUpdate)
+		copied[alertID] = statsCopy
+	}
+	return copied
+}
+
 type alertDeliveryEntry struct {
 	cancel chan struct{}
 	done   chan struct{}
-	sendMu *sync.Mutex
+	sendCh chan struct{} // one-slot lock shared by successive deliveries of one alert/server pair
 }
 
 type alertDeliveryPhase uint8
@@ -110,12 +140,12 @@ func startAlertDelivery(alert *model.AlertRule, server *model.Server, message, m
 	if alertDeliveries[alert.ID] == nil {
 		alertDeliveries[alert.ID] = make(map[uint64]*alertDeliveryEntry)
 	}
-	sendMu := new(sync.Mutex)
+	sendCh := make(chan struct{}, 1)
 	if old := alertDeliveries[alert.ID][server.ID]; old != nil {
 		close(old.cancel)
-		sendMu = old.sendMu
+		sendCh = old.sendCh
 	}
-	entry := &alertDeliveryEntry{cancel: make(chan struct{}), done: make(chan struct{}), sendMu: sendMu}
+	entry := &alertDeliveryEntry{cancel: make(chan struct{}), done: make(chan struct{}), sendCh: sendCh}
 	alertDeliveries[alert.ID][server.ID] = entry
 	alertDeliveryMu.Unlock()
 
@@ -126,9 +156,15 @@ func startAlertDelivery(alert *model.AlertRule, server *model.Server, message, m
 		runAlertDelivery(entry.cancel, func() bool {
 			// Serialize incident/recovery delivery for this alert/server pair.
 			// A recovery can cancel a pending incident, but never overtake an
-			// already-running network request.
-			entry.sendMu.Lock()
-			defer entry.sendMu.Unlock()
+			// already-running network request. A superseded delivery stops
+			// waiting for that request instead of queueing behind it, so a
+			// flapping server cannot pile up goroutines behind a stalled send.
+			select {
+			case entry.sendCh <- struct{}{}:
+				defer func() { <-entry.sendCh }()
+			case <-entry.cancel:
+				return true
+			}
 			select {
 			case <-entry.cancel:
 				return true
@@ -324,7 +360,15 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 		}
 		alertsLastMetricSeq[alert.ID][server.ID] = runtime.ReportSequence
 	}
-	point, known := alert.SnapshotStatusWithRuntime(AlertsCycleTransferStatsStore[alert.ID], server, runtime, DB)
+	// 评估周期流量规则会改写统计里的 map，而这里和读取方都只持有 AlertsLock 的读锁，
+	// 必须另外互斥（见 cycleTransferStatsMu）。
+	// 解锁必须用 defer：本函数开头会 recover 评估过程中的 panic，不用 defer 的话
+	// 一次 panic 就让这把锁永远不释放，之后所有规则评估和 /service 接口全部卡死。
+	point, known := func() ([]bool, bool) {
+		cycleTransferStatsMu.Lock()
+		defer cycleTransferStatsMu.Unlock()
+		return alert.SnapshotStatusWithRuntime(AlertsCycleTransferStatsStore[alert.ID], server, runtime, DB)
+	}()
 	if !known {
 		alertsStore[alert.ID][server.ID] = nil
 		return

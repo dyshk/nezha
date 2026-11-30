@@ -64,16 +64,25 @@ type Server struct {
 // value: two words on the heap (type ptr + data ptr). Concurrent assignment
 // produced torn reads detectable by `go test -race` and crashable in production.
 //
-// sendMu lives on the holder (not on *Server) so it is bound to the stream
+// sendPermit lives on the holder (not on *Server) so it is bound to the stream
 // itself: CopyFromRunningServer shares the same holder pointer with the new
 // *Server, and SendTask locks via the holder, guaranteeing serialized SendMsg
 // even when old/new *Server objects briefly co-exist during edit/transfer.
 type taskStreamHolder struct {
-	s      pb.NezhaService_RequestTaskServer
-	sendMu sync.Mutex
+	s            pb.NezhaService_RequestTaskServer
+	sendPermit   chan struct{}
+	failed       chan struct{}
+	failOnce     sync.Once
+	queueMu      sync.Mutex
+	queue        []queuedAgentTask
+	queueRunning bool
 }
 
 type serverRuntimeHolder struct {
+	// leaseMu serializes a state stream's updates, disconnect and replacement
+	// together with their side effects, which may wait for the database. It is
+	// taken before mu, which is never held across a side effect.
+	leaseMu        sync.Mutex
 	mu             sync.Mutex
 	canonical      *Server
 	stream         pb.NezhaService_ReportSystemStateServer
@@ -185,9 +194,11 @@ func (lease StateStreamLease) updateState(receiver *Server, state *HostState, la
 	if lease.holder == nil {
 		return false
 	}
+	lease.holder.leaseMu.Lock()
+	defer lease.holder.leaseMu.Unlock()
 	lease.holder.mu.Lock()
-	defer lease.holder.mu.Unlock()
 	if lease.holder.generation != lease.generation || lease.holder.stream == nil || lease.holder.canonical == nil || (receiver != nil && lease.holder.canonical != receiver) {
+		lease.holder.mu.Unlock()
 		return false
 	}
 	canonical := lease.holder.canonical
@@ -201,12 +212,15 @@ func (lease StateStreamLease) updateState(receiver *Server, state *HostState, la
 	}
 	canonical.PrevTransferInSnapshot = lease.holder.prevIn
 	canonical.PrevTransferOutSnapshot = lease.holder.prevOut
+	// Published together with the state it identifies: a snapshot taken during
+	// the side effect must not pair this report with its predecessor's sequence.
+	lease.holder.reportSequence = nextServerReportSequence.Add(1)
+	lease.holder.mu.Unlock()
 	if sideEffect != nil {
 		if err := sideEffect(); err != nil {
 			return false
 		}
 	}
-	lease.holder.reportSequence = nextServerReportSequence.Add(1)
 	return true
 }
 
@@ -224,14 +238,17 @@ func (lease StateStreamLease) clear(receiver *Server, sideEffect func()) bool {
 	if lease.holder == nil {
 		return false
 	}
+	lease.holder.leaseMu.Lock()
+	defer lease.holder.leaseMu.Unlock()
 	lease.holder.mu.Lock()
-	defer lease.holder.mu.Unlock()
 	if lease.holder.generation != lease.generation || lease.holder.stream == nil || lease.holder.canonical == nil || (receiver != nil && lease.holder.canonical != receiver) {
+		lease.holder.mu.Unlock()
 		return false
 	}
 	lease.holder.stream = nil
 	lease.holder.lastActive = time.Time{}
 	lease.holder.canonical.LastActive = time.Time{}
+	lease.holder.mu.Unlock()
 	if sideEffect != nil {
 		sideEffect()
 	}
@@ -242,10 +259,14 @@ func (lease StateStreamLease) clear(receiver *Server, sideEffect func()) bool {
 // can deliver tasks to the agent. Pass nil to detach (e.g. on disconnect).
 func (s *Server) SetTaskStream(stream pb.NezhaService_RequestTaskServer) {
 	if stream == nil {
-		s.taskStream.Store(nil)
+		if old := s.taskStream.Swap(nil); old != nil {
+			old.fail()
+		}
 		return
 	}
-	s.taskStream.Store(&taskStreamHolder{s: stream})
+	if old := s.taskStream.Swap(&taskStreamHolder{s: stream, sendPermit: make(chan struct{}, 1), failed: make(chan struct{})}); old != nil {
+		old.fail()
+	}
 }
 
 // adoptTaskStreamHolder publishes an existing holder verbatim. Used by
@@ -268,6 +289,7 @@ func (s *Server) ClearTaskStreamIfCurrent(stream pb.NezhaService_RequestTaskServ
 			return false
 		}
 		if s.taskStream.CompareAndSwap(h, nil) {
+			h.fail()
 			return true
 		}
 	}
@@ -286,7 +308,7 @@ func (s *Server) GetTaskStream() pb.NezhaService_RequestTaskServer {
 }
 
 // SendTask dispatches a task on the agent's RequestTask stream under the
-// holder's sendMu so concurrent dispatchers (cron, server-transfer
+// holder's send permit so concurrent dispatchers (cron, server-transfer
 // ApplyConfig, MCP CallAgent, MCP fs.transfer, force-update, report-config)
 // cannot violate grpc-go's "one SendMsg goroutine per stream" rule. Returns
 // ErrTaskStreamOffline if the agent has not published a stream yet; callers
@@ -296,13 +318,17 @@ func (s *Server) GetTaskStream() pb.NezhaService_RequestTaskServer {
 // edit/transfer rotations replacing *Server in the singleton map still share
 // a single lock across the old and new objects pointing at the same stream.
 func (s *Server) SendTask(task *pb.Task) error {
+	return s.SendTaskGuarded(task, nil)
+}
+
+// SendTaskGuarded holds admission through the actual Send, including transport
+// cleanup after timeout, but never through waiting for an agent reply.
+func (s *Server) SendTaskGuarded(task *pb.Task, admit func() (func(), error)) error {
 	h := s.taskStream.Load()
 	if h == nil {
 		return ErrTaskStreamOffline
 	}
-	h.sendMu.Lock()
-	defer h.sendMu.Unlock()
-	return h.s.Send(task)
+	return h.sendBefore(task, time.Now().Add(agentTaskSendTimeout), admit)
 }
 
 // AttachStateStream returns the ownership generation used to serialize state
@@ -312,7 +338,6 @@ func (s *Server) AttachStateStream(stream pb.NezhaService_ReportSystemStateServe
 		return StateStreamLease{}
 	}
 	runtimeHolderInitMu.Lock()
-	defer runtimeHolderInitMu.Unlock()
 	holder := s.runtime.Load()
 	if holder == nil {
 		candidate := &serverRuntimeHolder{canonical: s, state: cloneHostState(s.State), host: cloneHost(s.Host), lastActive: s.LastActive, prevIn: s.PrevTransferInSnapshot, prevOut: s.PrevTransferOutSnapshot}
@@ -322,11 +347,33 @@ func (s *Server) AttachStateStream(stream pb.NezhaService_ReportSystemStateServe
 			holder = s.runtime.Load()
 		}
 	}
+	// leaseMu may be held across a database call: never wait for it under the
+	// global runtimeHolderInitMu, which every server's RuntimeSnapshot needs.
+	runtimeHolderInitMu.Unlock()
+	holder.leaseMu.Lock()
+	defer holder.leaseMu.Unlock()
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.generation++
 	holder.stream = stream
 	return StateStreamLease{holder: holder, generation: holder.generation}
+}
+
+// RevokeStateStream ends the agent's ReportSystemState session from the
+// dashboard side. The stream authenticates only when it is opened, so this is
+// how a credential that stops being valid is taken away from a stream that is
+// already open: the lease handed out by AttachStateStream stops being current
+// and can neither update nor clear the runtime state any more.
+func (s *Server) RevokeStateStream() {
+	holder := s.RuntimeHandle().holder
+	holder.mu.Lock()
+	defer holder.mu.Unlock()
+	holder.generation++
+	holder.stream = nil
+	holder.lastActive = time.Time{}
+	if holder.canonical != nil {
+		holder.canonical.LastActive = time.Time{}
+	}
 }
 
 func (s *Server) UpdateStateIfCurrent(lease StateStreamLease, state *HostState, lastActive time.Time) bool {
@@ -520,12 +567,16 @@ func (s *Server) AfterFind(tx *gorm.DB) error {
 			return nil
 		}
 	}
+	// 重复 profile ID 会让 UpdateDDNS 为同一 profile 重复起 goroutine 外呼
+	// （GHSA-8fgr-wx8p-v6q7），读取时收敛历史膨胀数据。
+	s.DDNSProfiles = UniqueIDs(s.DDNSProfiles)
 	if s.OverrideDDNSDomainsRaw != "" {
 		if err := json.Unmarshal([]byte(s.OverrideDDNSDomainsRaw), &s.OverrideDDNSDomains); err != nil {
 			log.Println("NEZHA>> Server.AfterFind:", err)
 			return nil
 		}
 	}
+	s.OverrideDDNSDomains = PruneOverrideDDNSDomains(s.OverrideDDNSDomains, s.DDNSProfiles)
 	return nil
 }
 

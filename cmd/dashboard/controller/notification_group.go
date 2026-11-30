@@ -70,9 +70,11 @@ func createNotificationGroup(c *gin.Context) (uint64, error) {
 	if err := c.ShouldBindJSON(&ngf); err != nil {
 		return 0, err
 	}
+	// Compact removes adjacent duplicates only.
+	slices.Sort(ngf.Notifications)
 	ngf.Notifications = slices.Compact(ngf.Notifications)
 
-	if !singleton.NotificationShared.CheckPermission(c, slices.Values(ngf.Notifications)) {
+	if !singleton.NotificationShared.CheckBindPermission(c, slices.Values(ngf.Notifications)) {
 		return 0, singleton.Localizer.ErrorT("permission denied")
 	}
 
@@ -141,7 +143,11 @@ func updateNotificationGroup(c *gin.Context) (any, error) {
 		return nil, err
 	}
 
-	if !singleton.NotificationShared.CheckPermission(c, slices.Values(ngf.Notifications)) {
+	// Compact removes adjacent duplicates only.
+	slices.Sort(ngf.Notifications)
+	ngf.Notifications = slices.Compact(ngf.Notifications)
+
+	if !singleton.NotificationShared.CheckBindPermission(c, slices.Values(ngf.Notifications)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
@@ -155,7 +161,6 @@ func updateNotificationGroup(c *gin.Context) (any, error) {
 	}
 
 	ngDB.Name = ngf.Name
-	ngf.Notifications = slices.Compact(ngf.Notifications)
 
 	var count int64
 	if err := singleton.DB.Model(&model.Notification{}).Where("id in (?)", ngf.Notifications).Count(&count).Error; err != nil {
@@ -224,11 +229,20 @@ func batchDeleteNotificationGroup(c *gin.Context) (any, error) {
 		}
 	}
 
+	// Only the caller's rows: see deletableRowIDs. This endpoint was missed
+	// by the fix of GHSA-wx5f-wmgm-ghf4; the SELECT above cannot see a group
+	// committed after it, so an unscoped DELETE removed other users' new
+	// groups (GHSA-rx7f-phgv-7w2g).
+	var deleted []uint64
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Delete(&model.NotificationGroup{}, "id in (?)", ngn).Error; err != nil {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.NotificationGroup{}, ngn); err != nil || len(deleted) == 0 {
 			return err
 		}
-		if err := tx.Unscoped().Delete(&model.NotificationGroupNotification{}, "notification_group_id in (?)", ngn).Error; err != nil {
+		if err := tx.Unscoped().Delete(&model.NotificationGroup{}, "id in (?)", deleted).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Delete(&model.NotificationGroupNotification{}, "notification_group_id in (?)", deleted).Error; err != nil {
 			return err
 		}
 		return nil
@@ -238,6 +252,6 @@ func batchDeleteNotificationGroup(c *gin.Context) (any, error) {
 		return nil, newGormError("%v", err)
 	}
 
-	singleton.NotificationShared.DeleteGroup(ngn)
+	singleton.NotificationShared.DeleteGroup(deleted)
 	return nil, nil
 }

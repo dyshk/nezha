@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 var (
@@ -23,6 +24,7 @@ var (
 func TestNewRequestWrapper_closesHijackedConnectionWhenRequestWriteFails(t *testing.T) {
 	// Given
 	conn := newRequestWrapperTestConn(errConnClose)
+	conn.readErr = errRequestWrite
 	req := &http.Request{
 		Method:        "POST",
 		URL:           &url.URL{Scheme: "http", Host: "example.test", Path: "/nat"},
@@ -32,18 +34,19 @@ func TestNewRequestWrapper_closesHijackedConnectionWhenRequestWriteFails(t *test
 	writer := &requestWrapperTestResponseWriter{conn: conn}
 
 	// When
-	_, err := NewRequestWrapper(req, writer)
-
-	// Then
-	if err == nil || !strings.Contains(err.Error(), errRequestWrite.Error()) {
-		t.Fatalf("expected request write error, got %v", err)
+	wrapper, err := NewRequestWrapper(req, writer)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !errors.Is(err, errBodyClose) {
-		t.Fatalf("expected body close error, got %v", err)
+	_, readErr := io.ReadAll(wrapper)
+	if readErr == nil || !strings.Contains(readErr.Error(), errRequestWrite.Error()) {
+		t.Fatalf("expected streamed body error, got %v", readErr)
 	}
+	err = wrapper.Close()
 	if !errors.Is(err, errConnClose) {
-		t.Fatalf("expected connection close error, got %v", err)
+		t.Fatalf("missing cleanup errors: %v", err)
 	}
+
 	if got := conn.closeCount.Load(); got != 1 {
 		t.Fatalf("expected one connection close, got %d", got)
 	}
@@ -156,10 +159,53 @@ func TestRequestWrapper_Close_concurrentCallersWaitForCopyToUnblock(t *testing.T
 	}
 }
 
+func TestRequestWrapper_Close_waitsForProducerBeforeClosingBody(t *testing.T) {
+	// Given a producer that is still using the request when Close is called.
+	// Body.Close fills req.Trailer, which req.Write iterates, so closing the
+	// body earlier is a fatal concurrent map iteration and map write.
+	reader, producer := io.Pipe()
+	producerDone := make(chan struct{})
+	var closedBeforeProducerDone atomic.Bool
+	body := &requestWrapperTestBody{onClose: func() {
+		select {
+		case <-producerDone:
+		default:
+			closedBeforeProducerDone.Store(true)
+		}
+	}}
+	rw := &RequestWrapper{
+		req:          &http.Request{Body: body},
+		reader:       reader,
+		pipe:         reader,
+		producerDone: producerDone,
+		writer:       newRequestWrapperTestConn(nil),
+		closeDone:    make(chan struct{}),
+	}
+	go func() {
+		defer close(producerDone)
+		_, _ = producer.Write([]byte("request line"))
+		time.Sleep(20 * time.Millisecond)
+	}()
+
+	// When
+	if err := rw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Then
+	if closedBeforeProducerDone.Load() {
+		t.Fatal("request body closed while the producer was still writing the request")
+	}
+	if got := body.closeCount.Load(); got != 1 {
+		t.Fatalf("expected one body close, got %d", got)
+	}
+}
+
 type requestWrapperTestBody struct {
 	readErr    error
 	closeErr   error
 	closeCount atomic.Int32
+	onClose    func()
 }
 
 func (b *requestWrapperTestBody) Read([]byte) (int, error) {
@@ -171,12 +217,16 @@ func (b *requestWrapperTestBody) Read([]byte) (int, error) {
 
 func (b *requestWrapperTestBody) Close() error {
 	b.closeCount.Add(1)
+	if b.onClose != nil {
+		b.onClose()
+	}
 	return b.closeErr
 }
 
 type requestWrapperTestConn struct {
 	net.Conn
 	closeErr    error
+	readErr     error
 	closeCount  atomic.Int32
 	closeOnce   sync.Once
 	readStarted chan struct{}
@@ -192,6 +242,9 @@ func newRequestWrapperTestConn(closeErr error) *requestWrapperTestConn {
 }
 
 func (c *requestWrapperTestConn) Read([]byte) (int, error) {
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
 	select {
 	case <-c.readStarted:
 	default:
@@ -200,6 +253,8 @@ func (c *requestWrapperTestConn) Read([]byte) (int, error) {
 	<-c.readDone
 	return 0, io.ErrClosedPipe
 }
+
+func (c *requestWrapperTestConn) SetDeadline(time.Time) error { return nil }
 
 func (c *requestWrapperTestConn) Write(p []byte) (int, error) {
 	return len(p), nil

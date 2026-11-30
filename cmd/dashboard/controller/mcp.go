@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -69,6 +70,26 @@ const (
 // per-request batched arguments while making OOM-via-decode impossible.
 const mcpJSONRPCMaxBodyBytes = 8 * 1024 * 1024
 
+// Bounds on request-controlled text that is repeated in a reply. The body cap
+// above limits what is read, not what is written back: a reply is rendered in
+// memory and the JSON encoder writes '<', '>' and '&' as six-byte escapes, so
+// an 8 MiB id, method or tool name would cost a ~50 MB answer per call, rate
+// limit refusals included. The id is raw JSON and cannot be shortened, so a
+// longer one is refused; real clients send a number or a short string. Other
+// echoed text (method, tool name, argument decode errors) is truncated.
+const (
+	mcpJSONRPCMaxIDBytes = 256
+	mcpMaxEchoBytes      = 256
+)
+
+// mcpMaxInlineArgBytes bounds the bulk arguments a tool forwards to an agent
+// inline (fs.write content; server.exec cmd, args, cwd, env and stdin). The
+// envelope cap above is not enough for them: rpc.CallAgent re-encodes the
+// arguments into Task.Data (json.Marshal writes <, > and & as six bytes each)
+// and the gRPC layer copies the Task again, so every byte accepted here is
+// held many times over. Larger payloads go through fs.upload_url, which streams.
+const mcpMaxInlineArgBytes = 1024 * 1024
+
 // --- MCP types ---
 
 // mcpServerInfo MCP initialize 响应的 serverInfo 字段。
@@ -85,10 +106,11 @@ type mcpInitializeResult struct {
 
 // mcpToolDescriptor 是 tools/list 返回的单条 tool 描述。
 type mcpToolDescriptor struct {
-	Name         string         `json:"name"`
-	Description  string         `json:"description"`
-	InputSchema  map[string]any `json:"inputSchema"`
-	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	InputSchema  map[string]any  `json:"inputSchema"`
+	OutputSchema map[string]any  `json:"outputSchema,omitempty"`
+	Annotations  map[string]bool `json:"annotations,omitempty"`
 }
 
 // mcpToolsListResult tools/list 响应。
@@ -158,7 +180,7 @@ func listRegisteredMCPTools() []*mcpTool {
 
 // mcpEndpoint 处理 POST /mcp。
 // 鉴权：上游 apiTokenAuthMiddleware 已经把 PAT 解析到 CtxKeyAuthorizedUser，
-// 此处只要确认有 PAT 即可（不接受裸 JWT，避免浏览器误触）。
+// OAuth 也解析成同一权限身份；不接受裸 JWT，避免浏览器误触。
 func mcpEndpoint(c *gin.Context) {
 	if singleton.Conf == nil || !singleton.Conf.MCPEnabled() {
 		writeJSONRPCError(c, nil, rpcErrForbidden, "MCP is disabled by the dashboard administrator")
@@ -166,6 +188,7 @@ func mcpEndpoint(c *gin.Context) {
 	}
 	tok := APITokenFromContext(c)
 	if tok == nil {
+		mcpOAuthSetChallenge(c)
 		// 同时返回 HTTP 401 + JSON-RPC error：标准 MCP HTTP client 依赖
 		// HTTP 401 触发 auth 重试/OAuth discovery；JSON-RPC body 保留旧字段
 		// 不打破 ScopeDenied 类内部断言。
@@ -180,15 +203,19 @@ func mcpEndpoint(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, mcpJSONRPCMaxBodyBytes)
 	}
 
+	var req jsonRPCRequest
+	err := c.ShouldBindJSON(&req)
+
 	// Consume the per-token budget before validating the request so malformed
 	// envelopes and malformed tools/call params cannot flood the dashboard
-	// without counting against the limiter. The outcome is applied after the
-	// method is known so tools/call still surfaces the rate limit as a tool
-	// error rather than a transport-level error.
+	// without counting against the limiter, but only once the body is in: the
+	// client decides when the body arrives, so a verdict taken at the request
+	// head could be collected over many windows and spent in one instant. The
+	// outcome is applied after the method is known so tools/call still surfaces
+	// the rate limit as a tool error rather than a transport-level error.
 	rateLimited := !mcpRateLimiterShared.Allow(tok.ID)
 
-	var req jsonRPCRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err != nil {
 		if errors.Is(err, errors.New("http: request body too large")) || strings.Contains(err.Error(), "http: request body too large") {
 			writeJSONRPCErrorWithStatus(c, nil, rpcErrInvalidRequest, "request body exceeds MCP envelope size limit", http.StatusRequestEntityTooLarge)
 			return
@@ -202,7 +229,13 @@ func mcpEndpoint(c *gin.Context) {
 		writeJSONRPCError(c, nil, rpcErrParse, "invalid json-rpc envelope: "+err.Error())
 		return
 	}
-	if req.JSONRPC != "2.0" || req.Method == "" {
+	// Every reply below repeats req.ID, so an oversized one is dropped here,
+	// before the rate-limit branches, and the envelope is refused without it.
+	idTooLong := len(req.ID) > mcpJSONRPCMaxIDBytes
+	if idTooLong {
+		req.ID = nil
+	}
+	if req.JSONRPC != "2.0" || req.Method == "" || idTooLong {
 		if rateLimited {
 			writeJSONRPCErrorWithStatus(c, req.ID, rpcErrForbidden, "rate limit exceeded for this token", http.StatusTooManyRequests)
 			return
@@ -246,7 +279,7 @@ func mcpEndpoint(c *gin.Context) {
 	case "tools/call":
 		handleToolsCall(c, &req, tok)
 	default:
-		writeJSONRPCError(c, req.ID, rpcErrMethodNotFound, "method not supported: "+req.Method)
+		writeJSONRPCError(c, req.ID, rpcErrMethodNotFound, "method not supported: "+truncateString(req.Method, mcpMaxEchoBytes))
 	}
 }
 
@@ -259,9 +292,21 @@ func buildToolDescriptors() []mcpToolDescriptor {
 			Description:  t.Description,
 			InputSchema:  t.InputSchema,
 			OutputSchema: t.OutputSchema,
+			Annotations:  mcpToolAnnotations(t.Name),
 		})
 	}
 	return out
+}
+
+// Advertise read-only hints only for known reads. Unknown/future tools keep
+// the conservative write/destructive defaults in ChatGPT and other clients.
+func mcpToolAnnotations(name string) map[string]bool {
+	switch name {
+	case "meta.whoami", "server.list", "server.get", "fs.list", "fs.read":
+		return map[string]bool{"readOnlyHint": true, "destructiveHint": false}
+	default:
+		return map[string]bool{"readOnlyHint": false, "destructiveHint": true}
+	}
 }
 
 // toolCallParams 是 tools/call 的 params 结构。
@@ -288,7 +333,7 @@ func handleToolsCall(c *gin.Context, req *jsonRPCRequest, tok *model.APIToken) {
 	tool, ok := mcpTools[p.Name]
 	mcpToolsMu.RUnlock()
 	if !ok {
-		writeJSONRPCError(c, req.ID, rpcErrMethodNotFound, "unknown tool: "+p.Name)
+		writeJSONRPCError(c, req.ID, rpcErrMethodNotFound, "unknown tool: "+truncateString(p.Name, mcpMaxEchoBytes))
 		return
 	}
 
@@ -307,20 +352,18 @@ func handleToolsCall(c *gin.Context, req *jsonRPCRequest, tok *model.APIToken) {
 	}
 
 	finish := func(outcome, errCode, errMsg string, result any) {
+		var textPayload string
 		if outcome == model.MCPOutcomeOK {
-			textPayload, err := marshalMCPToolResult(result)
-			if err != nil {
+			var err error
+			if textPayload, err = marshalMCPToolResult(result); err != nil {
 				outcome = model.MCPOutcomeAgentError
 				errCode = model.MCPOutcomeAgentError
 				errMsg = "failed to encode tool result: " + err.Error()
 				result = nil
-			} else {
-				writeJSONRPCResult(c, req.ID, mcpToolCallResult{
-					Content:           []mcpContent{{Type: "text", Text: textPayload}},
-					StructuredContent: result,
-				})
 			}
 		}
+		// The call is audited before it is answered: how long the response
+		// takes, and whether it is ever read to the end, is up to the client.
 		audit.Outcome = outcome
 		audit.ErrorCode = errCode
 		audit.ErrorMsg = truncateString(errMsg, 512)
@@ -329,6 +372,10 @@ func handleToolsCall(c *gin.Context, req *jsonRPCRequest, tok *model.APIToken) {
 		mcpAuditWrite(audit, p.Arguments)
 
 		if outcome == model.MCPOutcomeOK {
+			writeJSONRPCResult(c, req.ID, mcpToolCallResult{
+				Content:           []mcpContent{{Type: "text", Text: textPayload}},
+				StructuredContent: result,
+			})
 			return
 		}
 		// Semantic tool failures may retain a typed structured result (notably
@@ -358,6 +405,15 @@ func handleToolsCall(c *gin.Context, req *jsonRPCRequest, tok *model.APIToken) {
 		c.Request = c.Request.WithContext(callCtx)
 	}
 
+	// The middlewares accepted the credential when the request head arrived,
+	// but the client decides when the body follows. Check it again now that the
+	// cancel hook is registered, so nothing invalidated in between is dispatched.
+	if err := revalidateMCPCallCredential(c, tok); err != nil {
+		code, msg := classifyToolError(err)
+		finish(code, code, msg, nil)
+		return
+	}
+
 	result, err := tool.Handler(c, p.Arguments)
 	if err != nil {
 		code, msg := classifyToolError(err)
@@ -370,6 +426,39 @@ func handleToolsCall(c *gin.Context, req *jsonRPCRequest, tok *model.APIToken) {
 		return
 	}
 	finish(model.MCPOutcomeOK, "", "", result)
+}
+
+var errMCPCredentialInvalid = newMCPError(model.MCPOutcomePermDenied, "credential revoked or expired")
+
+// revalidateMCPCallCredential repeats at dispatch what the auth middlewares
+// checked on the request head. The revocation registry only learns about
+// explicit revocations and forgets them after revokeTombstoneTTL; OAuth
+// credentials mostly die lazily (password change, refresh rotation, expiry,
+// audience change), so the stored rows are the only authority.
+func revalidateMCPCallCredential(c *gin.Context, tok *model.APIToken) error {
+	if singleton.Conf == nil || !singleton.Conf.MCPEnabled() {
+		return rpc.ErrMCPDisabled
+	}
+	if value, viaOAuth := c.Get(mcpOAuthGrantContextKey); viaOAuth {
+		grant, _ := value.(*model.MCPOAuthGrant)
+		if grant == nil || revalidateMCPOAuthCredential(grant.ID, grant.AccessHash, tok.ID, tok.UserID) != nil {
+			return errMCPCredentialInvalid
+		}
+		return nil
+	}
+	var current model.APIToken
+	if singleton.DB.First(&current, tok.ID).Error != nil || current.UserID != tok.UserID || current.IsExpired(time.Now()) {
+		return errMCPCredentialInvalid
+	}
+	var owner model.User
+	// The token version must still match: a password/profile change revokes
+	// the user's tokens, and the revocation tombstone that cancels calls in
+	// flight expires after a few minutes. Without this check a call whose
+	// body was held back past that point still ran with the revoked token.
+	if singleton.DB.Select("id", "token_version").First(&owner, tok.UserID).Error != nil || owner.TokenVersion != current.UserVersion {
+		return errMCPCredentialInvalid
+	}
+	return nil
 }
 
 // classifyToolError 把任何 handler 返回的 error 归类成审计 outcome + 安全错误消息。
@@ -389,10 +478,18 @@ func classifyToolError(err error) (code, msg string) {
 		// “管理员关了 MCP”误报成 agent 故障；错误文本透传原始原因。
 		return model.MCPOutcomeMCPDisabled, err.Error()
 	}
+	if errors.Is(err, rpc.ErrMCPTaskTooLarge) {
+		return model.MCPOutcomeInvalidArgs, err.Error()
+	}
 	return model.MCPOutcomeAgentError, err.Error()
 }
 
 // extractServerID 从 raw arguments JSON 里提取 server_id（best-effort，只用于审计字段）。
+//
+// server_id 完全由调用方填写，不使用它的 tool（server.list / meta.whoami）和被拒绝的
+// 调用也会走到这里。database/sql 无法绑定高位为 1 的 uint64，原样写入会让整条审计
+// INSERT 失败，调用方就能按次决定自己是否留痕；这种 ID 不可能对应真实 server，
+// 记 0 即可，args_hash 仍能关联到这次调用。
 func extractServerID(raw json.RawMessage) uint64 {
 	if len(raw) == 0 {
 		return 0
@@ -401,6 +498,9 @@ func extractServerID(raw json.RawMessage) uint64 {
 		ServerID uint64 `json:"server_id"`
 	}
 	_ = json.Unmarshal(raw, &probe)
+	if probe.ServerID > math.MaxInt64 {
+		return 0
+	}
 	return probe.ServerID
 }
 
@@ -479,7 +579,8 @@ func decodeToolArgs(raw json.RawMessage, out any) error {
 		return nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
+		// encoding/json quotes an out-of-range number literal in full.
+		return fmt.Errorf("invalid arguments: %s", truncateString(err.Error(), mcpMaxEchoBytes))
 	}
 	return nil
 }
@@ -498,8 +599,9 @@ func requireServerAccess(c *gin.Context, serverID uint64) (*model.Server, error)
 	if server == nil {
 		return nil, errMCPServerOffline
 	}
-	if !server.HasPermission(c) {
+	if !server.HasPermission(c) || (!callerIsAdmin(c) && singleton.ServerControlTransitioning(serverID)) {
 		return nil, errMCPPermDenied
 	}
+	c.Request = c.Request.WithContext(singleton.WithServerControlIdentity(c.Request.Context(), getUid(c), callerIsAdmin(c)))
 	return server, nil
 }

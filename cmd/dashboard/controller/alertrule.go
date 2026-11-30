@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/copier"
+	"gorm.io/gorm"
 
 	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/service/singleton"
@@ -158,17 +159,30 @@ func batchDeleteAlertRule(c *gin.Context) (any, error) {
 		}
 	}
 
-	if err := singleton.DB.Unscoped().Delete(&model.AlertRule{}, "id in (?)", ar).Error; err != nil {
+	// Only the caller's rows: see deletableRowIDs.
+	var deleted []uint64
+	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.AlertRule{}, ar); err != nil || len(deleted) == 0 {
+			return err
+		}
+		return tx.Unscoped().Delete(&model.AlertRule{}, "id in (?)", deleted).Error
+	})
+	if err != nil {
 		return nil, newGormError("%v", err)
 	}
 
-	singleton.OnDeleteAlert(ar)
+	singleton.OnDeleteAlert(deleted)
 	return nil, nil
 }
 
 func validateRule(c *gin.Context, r *model.AlertRule) error {
 	if !r.HasPermission(c) {
 		return singleton.Localizer.ErrorT("permission denied")
+	}
+	// 规范化必须先于 trigger task 权限校验（GHSA-8fgr-wx8p-v6q7）。
+	if err := normalizeAlertRuleReferences(r); err != nil {
+		return err
 	}
 	if len(r.Rules) > 0 {
 		for _, rule := range r.Rules {
@@ -195,6 +209,9 @@ func validateRule(c *gin.Context, r *model.AlertRule) error {
 					return singleton.Localizer.ErrorT("duration is too large")
 				}
 			} else {
+				if rule.CycleStart != nil && rule.CycleStart.Year() < 2000 {
+					return singleton.Localizer.ErrorT("cycle_start must be in year 2000 or later")
+				}
 				if !rule.HasSafeCycleUnit() {
 					return singleton.Localizer.ErrorT("invalid cycle unit")
 				}

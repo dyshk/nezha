@@ -69,9 +69,8 @@ func TestGetDDNSProvidersAllowsOwnedProfile(t *testing.T) {
 	}
 }
 
-// An admin-owned profile may be shared across servers (admin resources are
-// global), so an admin profile resolves regardless of the server owner.
-func TestGetDDNSProvidersAllowsAdminOwnedProfile(t *testing.T) {
+// Administrative ownership is not an explicit grant to another tenant.
+func TestGetDDNSProvidersSkipsForeignAdminOwnedProfile(t *testing.T) {
 	replaceUserInfoMapForSecurityTest(t, map[uint64]model.UserInfo{
 		1:   {Role: model.RoleAdmin}, // admin / profile owner
 		100: {Role: model.RoleMember},
@@ -88,8 +87,8 @@ func TestGetDDNSProvidersAllowsAdminOwnedProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(providers) != 1 {
-		t.Fatalf("expected admin-owned profile to resolve, got %d provider(s)", len(providers))
+	if len(providers) != 0 {
+		t.Fatalf("expected foreign admin-owned profile to be skipped, got %d provider(s)", len(providers))
 	}
 }
 
@@ -117,5 +116,58 @@ func TestGetDDNSProvidersSkipsUnownedZeroUserProfile(t *testing.T) {
 	}
 	if len(providers) != 0 {
 		t.Fatalf("expected UserID==0 foreign profile to be skipped, got %d provider(s)", len(providers))
+	}
+}
+
+// A DDNS update runs long after UpdateDDNS returned. The worker asks this
+// before every attempt, so each way of withdrawing its authority must be seen.
+func TestDDNSUpdateInForceFollowsCurrentState(t *testing.T) {
+	originalDDNS := DDNSShared
+	t.Cleanup(func() { DDNSShared = originalDDNS })
+
+	setup := func() (*ServerClass, *model.Server, *model.DDNSProfile) {
+		profile := &model.DDNSProfile{Common: model.Common{ID: 5, UserID: 100}, Provider: model.ProviderDummy}
+		DDNSShared = newDDNSClassForTest(profile)
+		server := &model.Server{Common: model.Common{ID: 1, UserID: 100}, EnableDDNS: true, DDNSProfiles: []uint64{5}}
+		servers := NewEmptyServerClassForTest()
+		servers.InsertForTest(server)
+		return servers, server, profile
+	}
+
+	servers, server, profile := setup()
+	if !servers.ddnsUpdateInForce(server, profile) {
+		t.Fatal("an untouched binding must stay in force")
+	}
+
+	servers, server, profile = setup()
+	DDNSShared.Delete([]uint64{5})
+	if servers.ddnsUpdateInForce(server, profile) {
+		t.Fatal("update still in force after the profile was deleted")
+	}
+
+	servers, server, profile = setup()
+	DDNSShared.Update(&model.DDNSProfile{Common: model.Common{ID: 5, UserID: 100}, Provider: model.ProviderDummy})
+	if servers.ddnsUpdateInForce(server, profile) {
+		t.Fatal("update still in force after the profile was edited")
+	}
+
+	// Disabling DDNS, unbinding the profile and changing the override domains
+	// all replace the registered server.
+	servers, server, profile = setup()
+	servers.InsertForTest(&model.Server{Common: model.Common{ID: 1, UserID: 100}})
+	if servers.ddnsUpdateInForce(server, profile) {
+		t.Fatal("update still in force after the server was edited")
+	}
+
+	servers, server, profile = setup()
+	servers.setUserID(1, 200)
+	if servers.ddnsUpdateInForce(server, profile) {
+		t.Fatal("update still in force after the server changed owner")
+	}
+
+	servers, server, profile = setup()
+	servers.Delete([]uint64{1})
+	if servers.ddnsUpdateInForce(server, profile) {
+		t.Fatal("update still in force after the server was deleted")
 	}
 }

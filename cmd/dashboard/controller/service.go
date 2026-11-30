@@ -27,13 +27,9 @@ import (
 // @Router /service [get]
 func showService(c *gin.Context) (*model.ServiceResponse, error) {
 	res, err, _ := requestGroup.Do(serviceResponseCacheKey(c), func() (any, error) {
-		singleton.AlertsLock.RLock()
-		defer singleton.AlertsLock.RUnlock()
 		stats := filterServiceStatsForViewer(c, singleton.ServiceSentinelShared.CopyStats())
-		var cycleTransferStats map[uint64]model.CycleTransferStats
-		copier.Copy(&cycleTransferStats, singleton.AlertsCycleTransferStatsStore)
 		return []any{
-			stats, filterCycleTransferStatsForViewer(c, cycleTransferStats),
+			stats, filterCycleTransferStatsForViewer(c, singleton.CopyCycleTransferStats()),
 		}, nil
 	})
 	if err != nil {
@@ -289,12 +285,10 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 
 	m := singleton.ServerShared.GetList()
 	server, ok := m[serverID]
-	if !ok || server == nil {
+	// Hidden and unknown IDs deliberately share one response so sequential
+	// server IDs cannot be enumerated by callers who may not view them.
+	if !ok || server == nil || !userCanViewServer(c, server) {
 		return nil, singleton.Localizer.ErrorT("server not found")
-	}
-
-	if !userCanViewServer(c, server) {
-		return nil, singleton.Localizer.ErrorT("unauthorized")
 	}
 	_, isMember := c.Get(model.CtxKeyAuthorizedUser)
 
@@ -487,6 +481,12 @@ func createService(c *gin.Context) (uint64, error) {
 	if err := model.ValidateServiceMonitorType(uint64(mf.Type)); err != nil {
 		return 0, err
 	}
+	if err := model.ValidateServiceLatency(mf.MinLatency, mf.MaxLatency); err != nil {
+		return 0, err
+	}
+	if err := model.ValidateServiceTarget(strings.TrimSpace(mf.Target)); err != nil {
+		return 0, err
+	}
 
 	if !isValidServiceCover(mf.Cover) {
 		return 0, singleton.Localizer.ErrorT("permission denied")
@@ -513,6 +513,7 @@ func createService(c *gin.Context) (uint64, error) {
 	m.RecoverTriggerTasks = mf.RecoverTriggerTasks
 	m.FailTriggerTasks = mf.FailTriggerTasks
 
+	normalizeServiceReferences(&m)
 	if err := validateServers(c, &m); err != nil {
 		return 0, err
 	}
@@ -554,6 +555,12 @@ func updateService(c *gin.Context) (any, error) {
 	if err := model.ValidateServiceMonitorType(uint64(mf.Type)); err != nil {
 		return nil, err
 	}
+	if err := model.ValidateServiceLatency(mf.MinLatency, mf.MaxLatency); err != nil {
+		return nil, err
+	}
+	if err := model.ValidateServiceTarget(strings.TrimSpace(mf.Target)); err != nil {
+		return nil, err
+	}
 
 	if !isValidServiceCover(mf.Cover) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
@@ -585,6 +592,7 @@ func updateService(c *gin.Context) (any, error) {
 	m.RecoverTriggerTasks = mf.RecoverTriggerTasks
 	m.FailTriggerTasks = mf.FailTriggerTasks
 
+	normalizeServiceReferences(&m)
 	if err := validateServers(c, &m); err != nil {
 		return 0, err
 	}
@@ -635,13 +643,19 @@ func batchDeleteService(c *gin.Context) (any, error) {
 		}
 	}
 
+	// Only the caller's rows: see deletableRowIDs.
+	var deleted []uint64
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
-		return tx.Unscoped().Delete(&model.Service{}, "id in (?)", ids).Error
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.Service{}, ids); err != nil || len(deleted) == 0 {
+			return err
+		}
+		return tx.Unscoped().Delete(&model.Service{}, "id in (?)", deleted).Error
 	})
 	if err != nil {
 		return nil, err
 	}
-	singleton.ServiceSentinelShared.Delete(ids)
+	singleton.ServiceSentinelShared.Delete(deleted)
 	singleton.ServiceSentinelShared.UpdateServiceList()
 	return nil, nil
 }

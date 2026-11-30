@@ -63,17 +63,29 @@ func updateServer(c *gin.Context) (any, error) {
 	if err := c.ShouldBindJSON(&sf); err != nil {
 		return nil, err
 	}
+	// DDNSShared.CheckPermission 不去重；重复 ID 会让 UpdateDDNS 重复外呼
+	// （GHSA-8fgr-wx8p-v6q7）。必须在权限校验前规范化。
+	sf.DDNSProfiles = model.UniqueIDs(sf.DDNSProfiles)
+	overrideDomains, err := normalizeOverrideDDNSDomains(sf.OverrideDDNSDomains, sf.DDNSProfiles)
+	if err != nil {
+		return nil, err
+	}
+	sf.OverrideDDNSDomains = overrideDomains
 
 	if !singleton.DDNSShared.CheckPermission(c, slices.Values(sf.DDNSProfiles)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
 	var s model.Server
+	// For members, unknown and foreign IDs share one response so server IDs
+	// cannot be enumerated across tenants. Administrators see every server.
 	if err := singleton.DB.First(&s, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+		if callerIsAdmin(c) {
+			return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+		}
+		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
-
-	if !s.HasPermission(c) {
+	if !s.HasPermission(c) || !serverRecordWritable(c, s.ID) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
@@ -98,13 +110,24 @@ func updateServer(c *gin.Context) (any, error) {
 	}
 	s.OverrideDDNSDomainsRaw = string(overrideDomainsRaw)
 
-	if err := singleton.DB.Save(&s).Error; err != nil {
-		return nil, newGormError("%v", err)
+	// The server may have been deleted since First. A plain Save would insert
+	// the row again when its UPDATE matches nothing; with a Select it does not.
+	// 归属不属于这个表单，不能跟着整行写回：上面读出这一行之后，转移的取消或超时
+	// 可能已经把 user_id 改回了来源用户，整行回写会用读到的旧值把它盖掉，服务器
+	// 就此归了目标用户且没有任何待确认状态。
+	saved := singleton.DB.Select("*").Omit("user_id").Save(&s)
+	if saved.Error != nil {
+		return nil, newGormError("%v", saved.Error)
 	}
-
-	rs, _ := singleton.ServerShared.Get(s.ID)
-	s.CopyFromRunningServer(rs)
-	singleton.ServerShared.Update(&s, "")
+	if saved.RowsAffected != 0 {
+		// 内存里的记录要用库里当前的归属，理由同上。
+		if err := singleton.DB.Model(&model.Server{}).Where("id = ?", s.ID).Pluck("user_id", &s.UserID).Error; err != nil {
+			return nil, newGormError("%v", err)
+		}
+	}
+	if saved.RowsAffected == 0 || !singleton.ServerShared.Replace(&s) {
+		return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+	}
 
 	return nil, nil
 }
@@ -129,23 +152,49 @@ func batchDeleteServer(c *gin.Context) (any, error) {
 	if !singleton.ServerShared.CheckPermission(c, slices.Values(servers)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
+	// Deleting a server mid-transfer cancels the transfer and frees its UUID
+	// for re-enrolment; the destination user does not own it until the agent
+	// has rotated.
+	if slices.ContainsFunc(servers, func(id uint64) bool { return !serverRecordWritable(c, id) }) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 
+	// Only the caller's rows: see deletableRowIDs. Everything below works on
+	// the deleted IDs, so another user's server is never dropped from memory.
+	var deleted []uint64
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Delete(&model.Server{}, "id in (?)", servers).Error; err != nil {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.Server{}, servers); err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Delete(&model.ServerGroupServer{}, "server_id in (?)", servers).Error; err != nil {
+		// For members it is all or nothing: an unknown ID is refused like a
+		// foreign one (the registry check above skips both), so the answer
+		// does not reveal which server IDs exist. Administrators see every
+		// server, so unknown IDs are skipped for them as before.
+		if !callerIsAdmin(c) && len(deleted) != len(slices.Compact(slices.Sorted(slices.Values(servers)))) {
+			return errBatchDeleteForeignServer
+		}
+		if len(deleted) == 0 {
+			return nil
+		}
+		if err := tx.Unscoped().Delete(&model.Server{}, "id in (?)", deleted).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Delete(&model.ServerGroupServer{}, "server_id in (?)", deleted).Error; err != nil {
 			return err
 		}
 		return nil
 	})
 
+	if errors.Is(err, errBatchDeleteForeignServer) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 	if err != nil {
 		return nil, newGormError("%v", err)
 	}
 
 	singleton.AlertsLock.Lock()
-	for _, sid := range servers {
+	for _, sid := range deleted {
 		for _, alert := range singleton.Alerts {
 			if singleton.AlertsCycleTransferStatsStore[alert.ID] != nil {
 				delete(singleton.AlertsCycleTransferStatsStore[alert.ID].ServerName, sid)
@@ -154,7 +203,9 @@ func batchDeleteServer(c *gin.Context) (any, error) {
 			}
 		}
 	}
-	singleton.DB.Unscoped().Delete(&model.Transfer{}, "server_id in (?)", servers)
+	if len(deleted) > 0 {
+		singleton.DB.Unscoped().Delete(&model.Transfer{}, "server_id in (?)", deleted)
+	}
 	singleton.AlertsLock.Unlock()
 
 	// Cancel any in-flight transfers BEFORE the in-memory ServerShared
@@ -164,8 +215,8 @@ func batchDeleteServer(c *gin.Context) (any, error) {
 	// transferID-guarded delete inside OnServersDeleted is the
 	// authoritative protection against that race; the ordering here is
 	// belt and braces.
-	singleton.ServerTransferShared.OnServersDeleted(servers)
-	singleton.ServerShared.Delete(servers)
+	singleton.ServerTransferShared.OnServersDeleted(deleted)
+	singleton.ServerShared.Delete(deleted)
 	return nil, nil
 }
 
@@ -200,9 +251,11 @@ func forceUpdateServer(c *gin.Context) (*model.ServerTaskResponse, error) {
 			continue
 		}
 		if server.GetTaskStream() != nil {
-			if err := server.SendTask(&pb.Task{
+			// Upgrade is a control operation too; recheck ownership and pending
+			// transitions at the actual send, including timeout cleanup.
+			if err := server.SendTaskGuarded(&pb.Task{
 				Type: model.TaskTypeUpgrade,
-			}); err != nil {
+			}, serverTaskAdmission(c, sid)); err != nil {
 				if errors.Is(err, model.ErrTaskStreamOffline) {
 					forceUpdateResp.Offline = append(forceUpdateResp.Offline, sid)
 				} else {
@@ -241,13 +294,27 @@ func getServerConfig(c *gin.Context) (string, error) {
 	if !ok || !s.HasPermission(c) || !patAllowsServer(c, id) {
 		return "", singleton.Localizer.ErrorT("permission denied")
 	}
+	releaseControl, controlErr := beginServerControl(c, id)
+	if controlErr != nil {
+		return "", controlErr
+	}
+	releaseControl() // Waiting for ConfigCache must not block ownership rollback.
 	if s.GetTaskStream() == nil {
 		return "", nil
 	}
 
-	if err := s.SendTask(&pb.Task{
+	// ConfigCache is one slot per server, not per request: a report whose
+	// reader disconnected or timed out stays in it. Drop it, so the answer can
+	// only be a report received after this caller was admitted. An older one
+	// may predate an ownership transfer and carry the previous owner's secret.
+	select {
+	case <-s.ConfigCache:
+	default:
+	}
+
+	if err := s.SendTaskGuarded(&pb.Task{
 		Type: model.TaskTypeReportConfig,
-	}); err != nil {
+	}, serverTaskAdmission(c, id)); err != nil {
 		if errors.Is(err, model.ErrTaskStreamOffline) {
 			return "", nil
 		}
@@ -255,11 +322,20 @@ func getServerConfig(c *gin.Context) (string, error) {
 	}
 
 	timeout := time.NewTimer(time.Second * 10)
+	defer timeout.Stop()
 	select {
+	case <-c.Request.Context().Done():
+		return "", c.Request.Context().Err()
 	case <-timeout.C:
 		return "", singleton.Localizer.ErrorT("operation timeout")
 	case data := <-s.ConfigCache:
-		timeout.Stop()
+		// Control was released for the wait, so ownership may have moved on
+		// and the report may already hold the next owner's credential.
+		releaseControl, controlErr := beginServerControl(c, id)
+		if controlErr != nil {
+			return "", controlErr
+		}
+		releaseControl()
 		switch data := data.(type) {
 		case string:
 			return data, nil
@@ -287,6 +363,8 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 	if err := c.ShouldBindJSON(&configForm); err != nil {
 		return nil, err
 	}
+	// 重复 ID 会向同一 agent 重复下发配置。
+	configForm.Servers = model.UniqueIDs(configForm.Servers)
 
 	var resp model.ServerTaskResponse
 	slist := singleton.ServerShared.GetList()
@@ -325,7 +403,10 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 					respMu.Unlock()
 					continue
 				}
-				if err := s.SendTask(task); err != nil {
+				// The transport can still be sending after its deadline returns.
+				// Keep ownership admission with the actual Send, not the HTTP call.
+				sendErr := s.SendTaskGuarded(task, serverTaskAdmission(c, s.ID))
+				if err := sendErr; err != nil {
 					respMu.Lock()
 					if errors.Is(err, model.ErrTaskStreamOffline) {
 						resp.Offline = append(resp.Offline, s.ID)
@@ -346,6 +427,13 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 	return &resp, nil
 }
 
+// batchMoveServerMaxIDs caps the id list of one batch-move request. Every
+// listed id, including unknown, foreign and repeated ones, is answered with
+// its own BatchMoveServerResult, so an unbounded list lets a small request
+// hold a response many times its size in memory. Matches the server_ids cap
+// of an API token.
+const batchMoveServerMaxIDs = 1000
+
 // Batch move servers to other user
 // @Summary Batch move servers to other user
 // @Security BearerAuth
@@ -361,6 +449,7 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 // @Description agent reconnects under the new secret (MarkVerified clears the
 // @Description pending window) or the transfer Cancel/Fail/Timeout-out and
 // @Description reverts Server.UserID to the source owner.
+// @Description At most 1000 server ids are accepted per request.
 // @Tags auth required
 // @Accept json
 // @Param request body model.BatchMoveServerForm true "BatchMoveServerForm"
@@ -371,6 +460,10 @@ func batchMoveServer(c *gin.Context) ([]model.BatchMoveServerResult, error) {
 	var moveForm model.BatchMoveServerForm
 	if err := c.ShouldBindJSON(&moveForm); err != nil {
 		return nil, err
+	}
+
+	if len(moveForm.Ids) > batchMoveServerMaxIDs {
+		return nil, singleton.Localizer.ErrorT("too many server ids (max %d)", batchMoveServerMaxIDs)
 	}
 
 	if moveForm.ToUser == 0 {
@@ -510,12 +603,10 @@ func getServerMetrics(c *gin.Context) (*model.ServerMetricsResponse, error) {
 	}
 
 	server, ok := singleton.ServerShared.Get(serverID)
-	if !ok {
+	// Hidden and unknown IDs deliberately share one response so sequential
+	// server IDs cannot be enumerated by callers who may not view them.
+	if !ok || server == nil || !userCanViewServer(c, server) {
 		return nil, singleton.Localizer.ErrorT("server not found")
-	}
-
-	if !userCanViewServer(c, server) {
-		return nil, singleton.Localizer.ErrorT("unauthorized")
 	}
 	_, isMember := c.Get(model.CtxKeyAuthorizedUser)
 

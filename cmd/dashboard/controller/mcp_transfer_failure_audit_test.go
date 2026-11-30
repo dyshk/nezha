@@ -65,7 +65,7 @@ func TestTransferDownload_AuditsTokenExpired(t *testing.T) {
 		"failed download must still produce an audit row so SIEM can observe the rejection")
 }
 
-func TestTransferDownload_AuditsRevalidateFailureWhenMCPDisabled(t *testing.T) {
+func TestTransferDownload_RejectsWithoutAuditWhenMCPDisabled(t *testing.T) {
 	cleanup, uid := setupMCPTest(t)
 	defer cleanup()
 	tok, _ := mkToken(t, uid, []string{model.ScopeServerRead}, nil)
@@ -86,10 +86,10 @@ func TestTransferDownload_AuditsRevalidateFailureWhenMCPDisabled(t *testing.T) {
 	req := httptest.NewRequest("GET", "/mcp/download/"+url, nil)
 	r.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusUnauthorized, w.Code)
-	require.Equal(t, int64(1),
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, int64(0),
 		countAuditRows(t, "fs.download", model.MCPOutcomeMCPDisabled),
-		"kill switch must be observable in audit log with outcome=mcp_disabled, not silently swallowed")
+		"disabled MCP must not let anonymous traffic grow the audit database")
 }
 
 func TestTransferUpload_AuditsTokenExpired(t *testing.T) {
@@ -118,7 +118,7 @@ func TestTransferUpload_AuditsTokenExpired(t *testing.T) {
 		"failed upload must still produce an audit row")
 }
 
-func TestTransferUpload_AuditsRevalidateFailureWhenMCPDisabled(t *testing.T) {
+func TestTransferUpload_RejectsWithoutAuditWhenMCPDisabled(t *testing.T) {
 	cleanup, uid := setupMCPTest(t)
 	defer cleanup()
 	tok, _ := mkToken(t, uid, []string{model.ScopeServerWrite}, nil)
@@ -140,8 +140,58 @@ func TestTransferUpload_AuditsRevalidateFailureWhenMCPDisabled(t *testing.T) {
 	req.ContentLength = 0
 	r.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusUnauthorized, w.Code)
-	require.Equal(t, int64(1),
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, int64(0),
 		countAuditRows(t, "fs.upload", model.MCPOutcomeMCPDisabled),
-		"upload kill switch must be observable in audit log")
+		"disabled uploads must not allocate audit rows")
+}
+
+// A URL refused for its direction or expiry is genuine: consumeTransferToken
+// has its entry and has verified its signature. The refusal must be audited
+// against the token the URL was minted from, outside the anonymous sampler
+// (5 rows per minute and address), not as a guess with user/token/server 0.
+func TestTransferRefusedGenuineURLIsAuditedForItsToken(t *testing.T) {
+	cleanup, uid := setupMCPTest(t)
+	defer cleanup()
+	tok, _ := mkToken(t, uid, []string{model.ScopeServerRead}, nil)
+	r := newTransferRouter(t)
+
+	refuse := func(expiresAt time.Time, method, route, wantBody string) {
+		t.Helper()
+		url, err := mintTransferToken(transferEntry{
+			UserID:    uid,
+			TokenID:   tok.ID,
+			ServerID:  7,
+			Path:      "/srv/blob",
+			Direction: transferDirDownload,
+			ExpiresAt: expiresAt,
+		})
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(method, route+url, strings.NewReader(""))
+		req.ContentLength = 0
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusUnauthorized, w.Code)
+		require.Equal(t, wantBody, w.Body.String())
+		_, err = consumeTransferToken(url, transferDirDownload)
+		require.Error(t, err, "a refused URL must stay consumed")
+	}
+	const each = 8 // more than the anonymous per-address budget
+	for range each {
+		refuse(time.Now().Add(time.Minute), "POST", "/mcp/upload/", "transfer token direction mismatch")
+		refuse(time.Now().Add(-time.Second), "GET", "/mcp/download/", "transfer token expired")
+	}
+
+	attributed := func(tool, outcome string) int64 {
+		t.Helper()
+		var cnt int64
+		require.NoError(t, singleton.DB.Model(&model.MCPAuditLog{}).
+			Where("tool = ? AND outcome = ? AND user_id = ? AND token_id = ? AND server_id = ?", tool, outcome, uid, tok.ID, 7).
+			Count(&cnt).Error)
+		return cnt
+	}
+	require.Equal(t, int64(each), attributed("fs.upload", model.MCPOutcomeInvalidArgs),
+		"every wrong-direction refusal must name the token of the URL")
+	require.Equal(t, int64(each), attributed("fs.download", model.MCPOutcomeScopeDenied),
+		"every expiry refusal must name the token of the URL")
 }

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -36,16 +37,26 @@ func createTerminal(c *gin.Context) (*model.CreateTerminalResponse, error) {
 	}
 
 	server, _ := singleton.ServerShared.Get(createTerminalReq.ServerID)
-	if server == nil {
+	if server == nil && callerIsAdmin(c) {
+		// Administrators see every server: no IDs to hide from them.
 		return nil, singleton.Localizer.ErrorT("server not found or not connected")
+	}
+	// Ownership before anything else: unknown and foreign IDs share one
+	// response, and only the caller's own servers reveal whether the agent is
+	// connected. Checking the stream first told members which foreign server
+	// IDs exist and whether they are online.
+	if server == nil || !server.HasPermission(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 	if server.GetTaskStream() == nil {
 		return nil, singleton.Localizer.ErrorT("server not found or not connected")
 	}
 
-	if !server.HasPermission(c) {
-		return nil, singleton.Localizer.ErrorT("permission denied")
+	releaseControl, controlErr := beginServerControl(c, server.ID)
+	if controlErr != nil {
+		return nil, controlErr
 	}
+	defer releaseControl()
 
 	streamId, err := uuid.GenerateUUID()
 	if err != nil {
@@ -72,6 +83,9 @@ func createTerminal(c *gin.Context) (*model.CreateTerminalResponse, error) {
 		cleanup()
 		return nil, err
 	}
+
+	// 浏览器一直不连上来的话，这条流不能永远占着配额（见 CloseStreamUnlessUserConnects）。
+	rpc.NezhaHandlerSingleton.CloseStreamUnlessUserConnects(streamId, unattachedStreamTimeout)
 
 	return &model.CreateTerminalResponse{
 		SessionID:  streamId,
@@ -107,7 +121,12 @@ func terminalStream(c *gin.Context) (any, error) {
 	}
 	wsConn.SetReadLimit(terminalWebSocketInputLimit)
 	conn := websocketx.NewConn(wsConn)
-	pingTransport := newWebsocketPingTransport(conn, wsConn.Close)
+	// Ending the session must detach the stream too: closing only the
+	// WebSocket does not end a relay that is blocked writing to an agent
+	// that stopped reading, and the deferred CloseStream waits for that relay.
+	pingTransport := newWebsocketPingTransport(conn, func() error {
+		return errors.Join(wsConn.Close(), rpc.NezhaHandlerSingleton.CloseStream(streamId))
+	})
 	stopPing := startWebsocketPingTicker(c.Request.Context(), time.Second*10, pingTransport)
 
 	deregisterPAT := registerPATConnection(c, func() { _ = pingTransport.Close() })

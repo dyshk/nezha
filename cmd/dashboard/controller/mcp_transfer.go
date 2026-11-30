@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -70,12 +71,15 @@ func validateTransferPath(path string) error {
 }
 
 type transferEntry struct {
-	UserID    uint64
-	TokenID   uint64
-	ServerID  uint64
-	Path      string
-	Direction transferDirection
-	ExpiresAt time.Time
+	ControlEpoch    uint64
+	UserID          uint64
+	TokenID         uint64
+	ServerID        uint64
+	Path            string
+	Direction       transferDirection
+	ExpiresAt       time.Time
+	OAuthGrantID    string
+	OAuthAccessHash string
 
 	// Upload-only optional knobs carried from MCP fs.upload_url tool args
 	// to transferUploadHandler so the upload handler can forward them into
@@ -103,9 +107,11 @@ func mcpTransferURLBase(c *gin.Context) (string, error) {
 	}
 
 	requestHost := strings.TrimSpace(c.Request.Host)
-	host := strings.TrimSpace(singleton.Conf.DashboardHost)
+	// Bearer URLs must use only persisted host settings, including reservations.
+	policy := singleton.Conf.NATDomainPolicySnapshot()
+	host := strings.TrimSpace(policy.DashboardHost)
 	if host == "" {
-		if !singleton.IsReservedDashboardHost(requestHost) {
+		if !policy.IsReservedHost(requestHost) {
 			return "", errMCPTransferHostNotConfigured
 		}
 		host = requestHost
@@ -141,12 +147,16 @@ func transferHMACSecret() string {
 // transferTokenSig 计算 entry 的 HMAC-SHA256 签名（hex）；mint 与 consume 共用。
 func transferTokenSig(e transferEntry) string {
 	mac := hmac.New(sha256.New, []byte(transferHMACSecret()))
-	fmt.Fprintf(mac, "%s|%d|%d|%d|%s|%d",
-		e.Direction, e.UserID, e.TokenID, e.ServerID, e.Path, e.ExpiresAt.UnixNano())
+	fmt.Fprintf(mac, "%s|%d|%d|%d|%s|%d|%d",
+		e.Direction, e.UserID, e.TokenID, e.ServerID, e.Path, e.ExpiresAt.UnixNano(), e.ControlEpoch)
+	if e.OAuthGrantID != "" || e.OAuthAccessHash != "" {
+		fmt.Fprintf(mac, "|oauth:%s:%s", e.OAuthGrantID, e.OAuthAccessHash)
+	}
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func mintTransferToken(e transferEntry) (string, error) {
+	e.ControlEpoch = singleton.ServerControlEpoch(e.ServerID)
 	id, err := utils.GenerateRandomString(24)
 	if err != nil {
 		return "", err
@@ -156,6 +166,10 @@ func mintTransferToken(e transferEntry) (string, error) {
 	return tok, nil
 }
 
+// consumeTransferToken returns the entry without an error only when the URL may
+// be used. A URL that is genuine (known and correctly signed) but refused for
+// its direction or age is returned together with the error, for audit
+// attribution only: the refusal belongs to the token the URL was minted from.
 func consumeTransferToken(tok string, dir transferDirection) (*transferEntry, error) {
 	raw, ok := transferEntries.LoadAndDelete(tok)
 	if !ok {
@@ -173,10 +187,10 @@ func consumeTransferToken(tok string, dir transferDirection) (*transferEntry, er
 		return nil, errors.New("transfer token signature mismatch")
 	}
 	if e.Direction != dir {
-		return nil, errors.New("transfer token direction mismatch")
+		return &e, errors.New("transfer token direction mismatch")
 	}
 	if time.Now().After(e.ExpiresAt) {
-		return nil, errors.New("transfer token expired")
+		return &e, errors.New("transfer token expired")
 	}
 	return &e, nil
 }
@@ -324,6 +338,9 @@ func handleFsUploadURL(c *gin.Context, raw json.RawMessage) (any, error) {
 	if err := decodeToolArgs(raw, &args); err != nil {
 		return nil, err
 	}
+	if len(args.Mode) > maxFsOptionLen {
+		return nil, errMCPInvalidArgs("mode too long")
+	}
 	if args.IfMatchSHA256 != "" {
 		if _, decErr := hex.DecodeString(args.IfMatchSHA256); decErr != nil || len(args.IfMatchSHA256) != 64 {
 			return nil, errMCPInvalidArgs("if_match_sha256 must be 64 hex chars")
@@ -380,6 +397,18 @@ func mintTransferTool(c *gin.Context, serverID uint64, path string, ttlSeconds i
 		UploadCreateDirs:    uploadExtras.UploadCreateDirs,
 		UploadIfMatchSHA256: uploadExtras.UploadIfMatchSHA256,
 	}
+	if value, exists := c.Get(mcpOAuthGrantContextKey); exists {
+		grant := value.(*model.MCPOAuthGrant)
+		entry.OAuthGrantID, entry.OAuthAccessHash = grant.ID, grant.AccessHash
+		if entry.ExpiresAt.After(grant.AccessExpiresAt) {
+			entry.ExpiresAt = grant.AccessExpiresAt
+		}
+	}
+	releaseControl, err := beginServerControl(c, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseControl()
 	t, err := mintTransferToken(entry)
 	if err != nil {
 		return nil, err
@@ -408,7 +437,7 @@ func transferRevokableContext(c *gin.Context, e *transferEntry) (context.Context
 	// complete header/chunk/final frame pins this goroutine, the IOStream and
 	// the spool tmpfile until the client disconnects, allowing concurrent
 	// hung transfers to exhaust resources within the rate limit.
-	ctx, cancel := context.WithTimeout(c.Request.Context(), maxTransferDuration)
+	ctx, cancel := context.WithTimeout(singleton.WithServerControlEpoch(c.Request.Context(), e.ControlEpoch), maxTransferDuration)
 	dereg := patConnectionRegistryShared.register(e.TokenID, cancel)
 	return ctx, func() {
 		dereg()
@@ -417,10 +446,15 @@ func transferRevokableContext(c *gin.Context, e *transferEntry) (context.Context
 }
 
 func transferDownloadHandler(c *gin.Context) {
+	// The kill switch applies before token parsing and anonymous audit writes.
+	if singleton.Conf == nil || !singleton.Conf.MCPEnabled() {
+		c.Status(http.StatusNotFound)
+		return
+	}
 	tok := c.Param("token")
 	entry, err := consumeTransferToken(tok, transferDirDownload)
 	if err != nil {
-		writeTransferFailureAudit(c, nil, "fs.download", classifyTransferConsumeError(err), err)
+		writeTransferFailureAudit(c, entry, "fs.download", classifyTransferConsumeError(err), err)
 		c.String(http.StatusUnauthorized, err.Error())
 		return
 	}
@@ -430,6 +464,21 @@ func transferDownloadHandler(c *gin.Context) {
 		return
 	}
 
+	var transferUser model.User
+	if err := singleton.DB.First(&transferUser, entry.UserID).Error; err != nil {
+		c.Status(http.StatusUnauthorized)
+		return
+	}
+	c.Request = c.Request.WithContext(singleton.WithServerControlIdentity(c.Request.Context(), entry.UserID, transferUser.Role.IsAdmin()))
+	// Admit against the user's own share before the agent is contacted, so one
+	// user's parked downloads cannot take every process-wide spool slot.
+	releaseShare, ok := acquireDownloadSpoolShare(entry.UserID)
+	if !ok {
+		writeTransferFailureAudit(c, entry, "fs.download", model.MCPOutcomeRateLimited, errTooManyDownloadsForUser)
+		c.String(http.StatusTooManyRequests, errTooManyDownloadsForUser.Error())
+		return
+	}
+	defer releaseShare()
 	ctx, stop := transferRevokableContext(c, entry)
 	defer stop()
 
@@ -466,47 +515,44 @@ func transferDownloadHandler(c *gin.Context) {
 		return
 	}
 
-	if err := relayDownloadFrames(c, stream, hdr.Size); err != nil {
+	// From the first body byte on, the client decides how long the response
+	// takes and whether its last byte is ever read. The row is therefore written
+	// once the agent's payload is complete and verified, before any of it is
+	// sent; a failure after that is the client's and adds no agent_error row.
+	recorded := false
+	err = relayDownloadFrames(ctx, c, stream, hdr.Size, func() {
+		recorded = true
+		_ = singleton.DB.Create(&model.MCPAuditLog{
+			UserID:   entry.UserID,
+			TokenID:  entry.TokenID,
+			Tool:     "fs.download",
+			ServerID: entry.ServerID,
+			Outcome:  model.MCPOutcomeOK,
+			IP:       c.GetString(model.CtxKeyRealIPStr),
+		}).Error
+	})
+	if err != nil && !recorded {
 		writeTransferFailureAudit(c, entry, "fs.download", model.MCPOutcomeAgentError, err)
-		return
 	}
-
-	_ = singleton.DB.Create(&model.MCPAuditLog{
-		UserID:   entry.UserID,
-		TokenID:  entry.TokenID,
-		Tool:     "fs.download",
-		ServerID: entry.ServerID,
-		Outcome:  model.MCPOutcomeOK,
-		IP:       c.GetString(model.CtxKeyRealIPStr),
-	}).Error
 }
 
 // transferUploadHandler 处理 POST /mcp/upload/:token；body 转发到 agent，
 // 单文件 hard cap 100MiB。
 func transferUploadHandler(c *gin.Context) {
-	tok := c.Param("token")
-	entry, err := consumeTransferToken(tok, transferDirUpload)
-	if err != nil {
-		writeTransferFailureAudit(c, nil, "fs.upload", classifyTransferConsumeError(err), err)
-		c.String(http.StatusUnauthorized, err.Error())
+	if singleton.Conf == nil || !singleton.Conf.MCPEnabled() {
+		c.Status(http.StatusNotFound)
 		return
 	}
-	if err := revalidateTransferEntry(entry); err != nil {
-		writeTransferFailureAudit(c, entry, "fs.upload", classifyTransferRevalidateError(err), err)
-		c.String(http.StatusUnauthorized, err.Error())
-		return
-	}
-
 	// 1) 体积闸门：Content-Length 必须存在并且不超过 cap。流式上传时这是
 	// 唯一能在打开 IOStream 之前就拒掉超大请求的依据，避免 agent 端
 	// 拒绝时已经占了一个连接。
 	if c.Request.ContentLength < 0 {
-		writeTransferFailureAudit(c, entry, "fs.upload", model.MCPOutcomeInvalidArgs, errors.New("Content-Length required"))
+		writeTransferFailureAudit(c, nil, "fs.upload", model.MCPOutcomeInvalidArgs, errors.New("Content-Length required"))
 		c.String(http.StatusLengthRequired, "Content-Length required")
 		return
 	}
 	if c.Request.ContentLength > model.MCPFsTransferMaxSize {
-		writeTransferFailureAudit(c, entry, "fs.upload", model.MCPOutcomeInvalidArgs, errors.New("body exceeds MCP transfer cap"))
+		writeTransferFailureAudit(c, nil, "fs.upload", model.MCPOutcomeInvalidArgs, errors.New("body exceeds MCP transfer cap"))
 		c.String(http.StatusRequestEntityTooLarge, "body exceeds MCP transfer cap (100MiB)")
 		return
 	}
@@ -517,16 +563,35 @@ func transferUploadHandler(c *gin.Context) {
 	expected := strings.ToLower(strings.TrimSpace(c.Query("sha256")))
 	if expected != "" {
 		if _, decErr := hex.DecodeString(expected); decErr != nil || len(expected) != 64 {
-			writeTransferFailureAudit(c, entry, "fs.upload", model.MCPOutcomeInvalidArgs, errors.New("sha256 must be 64 hex chars"))
+			writeTransferFailureAudit(c, nil, "fs.upload", model.MCPOutcomeInvalidArgs, errors.New("sha256 must be 64 hex chars"))
 			c.String(http.StatusBadRequest, "sha256 must be 64 hex chars")
 			return
 		}
+	}
+
+	tok := c.Param("token")
+	entry, err := consumeTransferToken(tok, transferDirUpload)
+	if err != nil {
+		writeTransferFailureAudit(c, entry, "fs.upload", classifyTransferConsumeError(err), err)
+		c.String(http.StatusUnauthorized, err.Error())
+		return
+	}
+	if err := revalidateTransferEntry(entry); err != nil {
+		writeTransferFailureAudit(c, entry, "fs.upload", classifyTransferRevalidateError(err), err)
+		c.String(http.StatusUnauthorized, err.Error())
+		return
 	}
 
 	// 上限再加一个字节做 MaxBytesReader 屏障：若客户端撒谎、实际 body 超过
 	// Content-Length，HTTP 层会立即截断并报 413。
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, model.MCPFsTransferMaxSize+1)
 
+	var transferUser model.User
+	if err := singleton.DB.First(&transferUser, entry.UserID).Error; err != nil {
+		c.Status(http.StatusUnauthorized)
+		return
+	}
+	c.Request = c.Request.WithContext(singleton.WithServerControlIdentity(c.Request.Context(), entry.UserID, transferUser.Role.IsAdmin()))
 	ctx, stop := transferRevokableContext(c, entry)
 	defer stop()
 
@@ -591,7 +656,8 @@ func transferUploadHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, model.FsWriteResult{Size: int64(final.Size), SHA256: hex.EncodeToString(final.SHA256)})
+	// Recorded before the reply, like fs.download: the write to the client is
+	// not a step the audit row may wait for.
 	_ = singleton.DB.Create(&model.MCPAuditLog{
 		UserID:   entry.UserID,
 		TokenID:  entry.TokenID,
@@ -600,11 +666,12 @@ func transferUploadHandler(c *gin.Context) {
 		Outcome:  model.MCPOutcomeOK,
 		IP:       c.GetString(model.CtxKeyRealIPStr),
 	}).Error
+	c.JSON(http.StatusOK, model.FsWriteResult{Size: int64(final.Size), SHA256: hex.EncodeToString(final.SHA256)})
 }
 
 // writeTransferFailureAudit 是 fs.upload / fs.download HTTP handler 失败路径
 // 共用的审计写入。outcome 必须用 model.MCPOutcome* 常量；entry 可以是 nil
-// （token consume 阶段就失败时拿不到 entry，UserID/TokenID/ServerID 写 0）。
+// （token 未知/已用/签名不符时拿不到 entry，UserID/TokenID/ServerID 写 0）。
 //
 // Anonymous failures (entry == nil) go through transferAnonAuditThrottleShared
 // per-IP sampler so an unauthenticated attacker cannot flood mcp_audit_log
@@ -612,6 +679,9 @@ func transferUploadHandler(c *gin.Context) {
 // throttle so SIEM signal stays intact.
 func writeTransferFailureAudit(c *gin.Context, entry *transferEntry, tool, outcome string, err error) {
 	ip := c.GetString(model.CtxKeyRealIPStr)
+	if ip == "" {
+		ip, _, _ = net.SplitHostPort(c.Request.RemoteAddr)
+	}
 	if entry == nil && !transferAnonAuditThrottleShared.shouldRecord(ip) {
 		return
 	}
@@ -713,13 +783,76 @@ type frameReceiver interface {
 // to 502, which forces us to defer the body write until the final NZTO
 // frame is observed; but we MUST NOT pay 100MiB of heap per concurrent
 // download to do so.
-func relayDownloadFrames(c *gin.Context, stream io.ReadWriteCloser, size int64) error {
+var downloadSpoolSlots = make(chan struct{}, 32)
+
+// maxDownloadSpoolsPerUser is one user's share of downloadSpoolSlots. A slot
+// stays taken until the agent has delivered the file and the HTTP client has
+// read it, or maxTransferDuration expires; without a share, one user parking
+// downloads on their own server would refuse every other user's download.
+const maxDownloadSpoolsPerUser = 4
+
+var (
+	downloadSpoolUsersMu sync.Mutex
+	downloadSpoolUsers   = make(map[uint64]int)
+)
+
+var errTooManyDownloadsForUser = errors.New("too many concurrent downloads for this user")
+
+// acquireDownloadSpoolShare counts an in-flight download against its user.
+// The returned release is safe to call more than once.
+func acquireDownloadSpoolShare(userID uint64) (func(), bool) {
+	downloadSpoolUsersMu.Lock()
+	defer downloadSpoolUsersMu.Unlock()
+	if downloadSpoolUsers[userID] >= maxDownloadSpoolsPerUser {
+		return nil, false
+	}
+	downloadSpoolUsers[userID]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			downloadSpoolUsersMu.Lock()
+			defer downloadSpoolUsersMu.Unlock()
+			if downloadSpoolUsers[userID]--; downloadSpoolUsers[userID] <= 0 {
+				delete(downloadSpoolUsers, userID)
+			}
+		})
+	}, true
+}
+
+// beforeBody, when not nil, is called once the payload is complete and
+// verified, before the first byte of it is written to the client.
+func relayDownloadFrames(ctx context.Context, c *gin.Context, stream io.ReadWriteCloser, size int64, beforeBody func()) error {
+	// Bound disk occupancy independently of IOStream quotas and client reading speed.
+	select {
+	case downloadSpoolSlots <- struct{}{}:
+	default:
+		c.String(http.StatusTooManyRequests, "download capacity exceeded")
+		return errors.New("download capacity exceeded")
+	}
+	releaseSlot := sync.OnceFunc(func() { <-downloadSpoolSlots })
+	defer releaseSlot()
+	responseControl := http.NewResponseController(c.Writer)
+	// The deployed net/http writer supports deadlines; in-memory recorders may not.
+	if err := responseControl.SetWriteDeadline(time.Now().Add(maxTransferDuration)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	defer responseControl.SetWriteDeadline(time.Time{})
 	spool, err := newTransferSpool()
 	if err != nil {
 		c.String(http.StatusInternalServerError, "transfer spool: "+err.Error())
 		return err
 	}
 	defer spool.Close()
+	// The slots are shared by every user, so the tmpfile and the slot also
+	// follow the transfer context (maxTransferDuration, PAT revocation, client
+	// disconnect) instead of only this function returning: the Read from the
+	// agent and the Write to the HTTP client below are in the peer's hands, and
+	// a stalled HTTP/2 connection does not fail a blocked Write at its deadline.
+	stopRelease := context.AfterFunc(ctx, func() {
+		spool.Close()
+		releaseSlot()
+	})
+	defer stopRelease()
 
 	// Hash the relayed bytes inline; we compare against the trailing
 	// NZTO declared sha256 in validateDownloadFinal so corrupt or
@@ -729,6 +862,9 @@ func relayDownloadFrames(c *gin.Context, stream io.ReadWriteCloser, size int64) 
 
 	remaining := size
 	header := make([]byte, 4+8)
+	// Built once: the agent chooses the chunk length, so nothing the relay
+	// does per frame may cost an allocation or a write(2) of its own.
+	sink := io.MultiWriter(spool, hasher)
 	for remaining > 0 {
 		if _, err := io.ReadFull(stream, header); err != nil {
 			c.String(http.StatusBadGateway, "stream relay failed: "+err.Error())
@@ -754,11 +890,14 @@ func relayDownloadFrames(c *gin.Context, stream io.ReadWriteCloser, size int64) 
 			c.String(http.StatusBadGateway, "stream relay failed: zero-length data frame while payload incomplete")
 			return errMCPMidstreamAbort
 		}
-		if int64(chunkLen) > remaining {
+		// Compare before narrowing: a length of 1<<63 or more is negative as
+		// int64, would pass a signed comparison and make io.CopyN copy nothing,
+		// which is the zero-progress frame rejected above under another spelling.
+		if chunkLen > uint64(remaining) {
 			c.String(http.StatusBadGateway, "agent oversent: more data bytes than declared size")
 			return errMCPMidstreamAbort
 		}
-		n, err := io.CopyN(io.MultiWriter(spool, hasher), stream, int64(chunkLen))
+		n, err := io.CopyN(sink, stream, int64(chunkLen))
 		if err != nil {
 			c.String(http.StatusBadGateway, "stream relay failed: "+err.Error())
 			return err
@@ -785,6 +924,9 @@ func relayDownloadFrames(c *gin.Context, stream io.ReadWriteCloser, size int64) 
 	if err := spool.Rewind(); err != nil {
 		c.String(http.StatusInternalServerError, "transfer spool rewind: "+err.Error())
 		return err
+	}
+	if beforeBody != nil {
+		beforeBody()
 	}
 	c.Header("Content-Type", "application/octet-stream")
 	c.Header("Content-Length", strconv.FormatInt(size, 10))
@@ -963,8 +1105,18 @@ func xferSizeFromU64(raw uint64) (int64, error) {
 // server 转手）时的兜底闸门：HMAC 签发与 sync.Map 一次性消费机制本身只能
 // 防伪造与防重放，无法感知后端状态。
 func revalidateTransferEntry(e *transferEntry) error {
+	if e.ControlEpoch != singleton.ServerControlEpoch(e.ServerID) {
+		return errors.New("target server ownership changed since URL issuance")
+	}
 	if singleton.Conf == nil || !singleton.Conf.MCPEnabled() {
 		return errors.New("MCP is disabled by the dashboard administrator")
+	}
+	// A derived URL must not outlive its OAuth credentials. Checking only the
+	// shared API Token row misses password changes, audience changes and rotation.
+	if e.OAuthGrantID != "" {
+		if err := revalidateMCPOAuthTransfer(e); err != nil {
+			return err
+		}
 	}
 	var tok model.APIToken
 	if err := singleton.DB.First(&tok, e.TokenID).Error; err != nil {
@@ -998,7 +1150,10 @@ func revalidateTransferEntry(e *transferEntry) error {
 	if err := singleton.DB.First(&user, e.UserID).Error; err != nil {
 		return errors.New("originating user no longer exists")
 	}
-	if user.Role != model.RoleAdmin && srv.GetUserID() != e.UserID {
+	if user.TokenVersion != tok.UserVersion {
+		return errors.New("originating api token revoked by credential change")
+	}
+	if user.Role != model.RoleAdmin && (srv.GetUserID() != e.UserID || singleton.ServerControlTransitioning(e.ServerID)) {
 		return errors.New("target server is no longer owned by the originating user")
 	}
 	return nil

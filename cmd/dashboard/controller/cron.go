@@ -3,9 +3,11 @@ package controller
 import (
 	"slices"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/copier"
+	"gorm.io/gorm"
 
 	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/service/singleton"
@@ -43,10 +45,20 @@ func listCron(c *gin.Context) ([]*model.Cron, error) {
 // @Success 200 {object} model.CommonResponse[uint64]
 // @Router /cron [post]
 func createCron(c *gin.Context) (uint64, error) {
+	// Scheduled commands execute autonomously; write scope cannot imply execution.
+	if tok := APITokenFromContext(c); tok != nil && !tok.HasScope(model.ScopeCronExec) {
+		return 0, singleton.Localizer.ErrorT("permission denied")
+	}
+
 	var cf model.CronForm
 	var cr model.Cron
 
 	if err := c.ShouldBindJSON(&cf); err != nil {
+		return 0, err
+	}
+	// 见 resource_reference_limits.go（GHSA-8fgr-wx8p-v6q7）。
+	cf.Servers = normalizeCronServers(cf.Cover, cf.Servers)
+	if err := model.ValidateCronCommand(cf.Command); err != nil {
 		return 0, err
 	}
 
@@ -81,17 +93,28 @@ func createCron(c *gin.Context) (uint64, error) {
 	}
 
 	var err error
+	var committed atomic.Bool
 	if cf.TaskType == model.CronTypeCronTask {
-		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronTrigger(&cr)); err != nil {
+		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, func() {
+			// Scheduler callbacks must not observe an uncommitted row or its mutable ID.
+			if committed.Load() {
+				singleton.CronTrigger(&cr)()
+			}
+		}); err != nil {
 			return 0, err
 		}
 	}
 
 	if err = singleton.DB.Create(&cr).Error; err != nil {
+		// Registration is provisional until persistence succeeds.
+		if cr.CronJobID != 0 {
+			singleton.CronShared.Remove(cr.CronJobID)
+		}
 		return 0, newGormError("%v", err)
 	}
 
 	singleton.CronShared.Update(&cr)
+	committed.Store(true)
 	return cr.ID, nil
 }
 
@@ -108,6 +131,11 @@ func createCron(c *gin.Context) (uint64, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /cron/{id} [patch]
 func updateCron(c *gin.Context) (any, error) {
+	// Scheduled commands execute autonomously; write scope cannot imply execution.
+	if tok := APITokenFromContext(c); tok != nil && !tok.HasScope(model.ScopeCronExec) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
+
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 64)
 	if err != nil {
@@ -117,6 +145,11 @@ func updateCron(c *gin.Context) (any, error) {
 	var cf model.CronForm
 	if err := c.ShouldBindJSON(&cf); err != nil {
 		return 0, err
+	}
+	// 见 resource_reference_limits.go（GHSA-8fgr-wx8p-v6q7）。
+	cf.Servers = normalizeCronServers(cf.Cover, cf.Servers)
+	if err := model.ValidateCronCommand(cf.Command); err != nil {
+		return nil, err
 	}
 
 	if !isValidCronCover(cf.Cover) {
@@ -157,18 +190,29 @@ func updateCron(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("scheduled tasks cannot be triggered by alarms")
 	}
 
+	var committed atomic.Bool
+	cr.CronJobID = 0 // Only remove the newly registered job on failure, never the prior live job.
 	// 对于计划任务类型，需要更新CronJob
 	if cf.TaskType == model.CronTypeCronTask {
-		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronTrigger(&cr)); err != nil {
+		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, func() {
+			// Scheduler callbacks must not observe an uncommitted row or its mutable ID.
+			if committed.Load() {
+				singleton.CronTrigger(&cr)()
+			}
+		}); err != nil {
 			return nil, err
 		}
 	}
 
 	if err = singleton.DB.Save(&cr).Error; err != nil {
+		if cr.CronJobID != 0 {
+			singleton.CronShared.Remove(cr.CronJobID)
+		}
 		return nil, newGormError("%v", err)
 	}
 
 	singleton.CronShared.Update(&cr)
+	committed.Store(true)
 	return nil, nil
 }
 
@@ -245,10 +289,19 @@ func batchDeleteCron(c *gin.Context) (any, error) {
 		}
 	}
 
-	if err := singleton.DB.Unscoped().Delete(&model.Cron{}, "id in (?)", cr).Error; err != nil {
+	// Only the caller's rows: see deletableRowIDs.
+	var deleted []uint64
+	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.Cron{}, cr); err != nil || len(deleted) == 0 {
+			return err
+		}
+		return tx.Unscoped().Delete(&model.Cron{}, "id in (?)", deleted).Error
+	})
+	if err != nil {
 		return nil, newGormError("%v", err)
 	}
 
-	singleton.CronShared.Delete(cr)
+	singleton.CronShared.Delete(deleted)
 	return nil, nil
 }

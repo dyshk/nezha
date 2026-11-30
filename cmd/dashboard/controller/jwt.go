@@ -12,7 +12,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 
-	"github.com/nezhahq/nezha/cmd/dashboard/controller/waf"
 	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/pkg/idcodec"
 	"github.com/nezhahq/nezha/pkg/utils"
@@ -66,16 +65,15 @@ func initParams() *jwt.GinJWTMiddleware {
 	return &jwt.GinJWTMiddleware{
 		Realm:      singleton.Conf.SiteName,
 		Key:        []byte(singleton.Conf.JWTSecretKey),
-		CookieName: "nz-jwt",
-		SendCookie: true,
+		CookieName: sessionCookieName,
+		// The cookie is written by setSessionCookie (per-request Secure,
+		// HttpOnly); gin-jwt only supports a fixed Secure flag.
+		SendCookie: false,
 		// Pin the signing algorithm so a future library default change (or an
 		// `alg: none` confusion attempt) cannot weaken token validation.
 		SigningAlgorithm: "HS256",
 		// Lax keeps OAuth callback redirects (top-level GET navigations from
 		// the provider domain) working while blocking cross-site POST CSRF.
-		// HttpOnly/Secure are intentionally left default: the frontend reads
-		// `!!document.cookie` for login-state display and many deployments
-		// terminate TLS at a proxy upstream — both warrant a separate change.
 		CookieSameSite: http.SameSiteLaxMode,
 		Timeout:        time.Hour * time.Duration(singleton.Conf.JWTTimeout),
 		MaxRefresh:     time.Hour * time.Duration(singleton.Conf.JWTTimeout),
@@ -94,6 +92,7 @@ func initParams() *jwt.GinJWTMiddleware {
 		TimeFunc:      time.Now,
 
 		LoginResponse: func(c *gin.Context, code int, token string, expire time.Time) {
+			setSessionCookie(c, token)
 			setCSRFCookie(c)
 			c.JSON(http.StatusOK, model.CommonResponse[model.LoginResponse]{
 				Success: true,
@@ -118,6 +117,16 @@ func payloadFunc() func(data any) jwt.MapClaims {
 
 func identityHandler() func(c *gin.Context) any {
 	return func(c *gin.Context) any {
+		// The dashboard sets nz-jwt once and host-only, so a request carries it
+		// twice only when another host under the same parent domain (e.g. a
+		// member NAT domain) planted a second one with Domain=<parent>. gin-jwt
+		// reads the first, and a longer Path lists the planted one first, so
+		// that host would choose the account this request runs as. Such a
+		// request has no trustworthy session: authenticate nobody.
+		if len(c.Request.CookiesNamed("nz-jwt")) > 1 {
+			return nil
+		}
+
 		claims := jwt.ExtractClaims(c)
 
 		keyID, ok := claims[jwtClaimKeyID].(string)
@@ -174,6 +183,23 @@ func identityHandler() func(c *gin.Context) any {
 	}
 }
 
+// jwtSessionStillLive repeats on tx what identityHandler checked when the
+// request arrived: the session belongs to the user, is neither revoked nor
+// expired, and was issued for the user's current token_version. A handler
+// that waits for a third party between authentication and a write calls it
+// first in the transaction of that write, so that it does not act for a
+// session that was revoked while it waited. The check is one conditional
+// UPDATE, so the transaction starts as a writer and needs no SQLite
+// read-to-write lock upgrade.
+func jwtSessionStillLive(tx *gorm.DB, keyID string, userID uint64) bool {
+	now := time.Now()
+	live := tx.Model(&model.JWTSession{}).
+		Where("key_id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?", keyID, userID, now).
+		Where("token_version = (?)", tx.Model(&model.User{}).Select("token_version").Where("id = ?", userID)).
+		Update("last_used_at", now)
+	return live.Error == nil && live.RowsAffected == 1
+}
+
 // User Login
 // @Summary user login
 // @Schemes
@@ -186,10 +212,23 @@ func identityHandler() func(c *gin.Context) any {
 func authenticator() func(c *gin.Context) (any, error) {
 	return func(c *gin.Context) (any, error) {
 		var loginVals model.LoginRequest
-		if err := c.ShouldBind(&loginVals); err != nil {
+		if c.GetHeader("Sec-Fetch-Site") == "cross-site" {
+			return nil, jwt.ErrFailedAuthentication
+		}
+		if !checkSameOrigin(c.Request) {
+			return nil, refuseLoginOriginMismatch(c)
+		}
+		if c.ContentType() != "application/json" {
+			return nil, jwt.ErrMissingLoginValues
+		}
+		// Form-compatible login permits cross-site form submissions without a preflight.
+		if err := c.ShouldBindJSON(&loginVals); err != nil {
 			return "", jwt.ErrMissingLoginValues
 		}
 
+		if loginVals.Username == "" || loginVals.Password == "" {
+			return nil, jwt.ErrFailedAuthentication
+		}
 		var user model.User
 		realip := c.GetString(model.CtxKeyRealIPStr)
 
@@ -226,9 +265,13 @@ func authorizator() func(data any, c *gin.Context) bool {
 
 func unauthorized() func(c *gin.Context, code int, message string) {
 	return func(c *gin.Context, code int, message string) {
+		errMsg := "ApiErrorUnauthorized"
+		if c.GetBool(ctxKeyLoginOriginMismatch) {
+			errMsg = loginOriginMismatchMessage()
+		}
 		c.JSON(http.StatusOK, model.CommonResponse[any]{
 			Success: false,
-			Error:   "ApiErrorUnauthorized",
+			Error:   errMsg,
 		})
 	}
 }
@@ -251,6 +294,7 @@ func refreshResponse(c *gin.Context, code int, token string, expire time.Time) {
 				"last_used_at": time.Now(),
 			}).Error
 	}
+	setSessionCookie(c, token)
 	setCSRFCookie(c)
 	c.JSON(http.StatusOK, model.CommonResponse[model.LoginResponse]{
 		Success: true,
@@ -259,6 +303,32 @@ func refreshResponse(c *gin.Context, code int, token string, expire time.Time) {
 			Expire: expire.Format(time.RFC3339),
 		},
 	})
+}
+
+// Logout
+// @Summary Logout
+// @Security BearerAuth
+// @Schemes
+// @Description Revoke the current login session and expire its cookie
+// @Tags auth required
+// @Produce json
+// @Success 200 {object} model.CommonResponse[any]
+// @Router /logout [post]
+//
+// The frontend used to "log out" by deleting its cookies only. That ends
+// nothing on the server: a token copied out of the browser (or sent in an
+// Authorization header) stayed valid until expiry. Revoke the session row so
+// identityHandler rejects it from now on. Only this session is revoked; the
+// user's other devices stay signed in.
+func logout(c *gin.Context) (any, error) {
+	keyID, _ := jwt.ExtractClaims(c)[jwtClaimKeyID].(string)
+	if keyID != "" {
+		if err := singleton.RevokeJWTSession(keyID); err != nil {
+			return nil, newGormError("%v", err)
+		}
+	}
+	clearSessionCookie(c)
+	return nil, nil
 }
 
 func fallbackAuthMiddleware(mw *jwt.GinJWTMiddleware) func(c *gin.Context) {
@@ -295,13 +365,8 @@ func fallbackAuthMiddleware(mw *jwt.GinJWTMiddleware) func(c *gin.Context) {
 		if identity != nil {
 			model.UnblockIP(singleton.DB, realIP, model.BlockIDToken)
 			c.Set(mw.IdentityKey, identity)
-		} else {
-			isIpMismatch := c.GetBool(model.CtxKeyIsIPMismatch)
-			if !isIpMismatch {
-				waf.ShowBlockPage(c, model.BlockIP(singleton.DB, realIP, model.WAFBlockReasonTypeBruteForceToken, model.BlockIDToken))
-				return
-			}
 		}
+		// Revoked or version-stale sessions are not evidence of an IP guessing attack.
 
 		c.Next()
 	}

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"strconv"
 	"time"
 
@@ -46,16 +47,24 @@ func createFM(c *gin.Context) (*model.CreateFMResponse, error) {
 	}
 
 	server, _ := singleton.ServerShared.Get(id)
-	if server == nil {
+	if server == nil && callerIsAdmin(c) {
+		// Administrators see every server: no IDs to hide from them.
 		return nil, singleton.Localizer.ErrorT("server not found or not connected")
+	}
+	// Ownership first, as in createTerminal: unknown and foreign IDs share one
+	// response and a foreign agent's connection state stays hidden.
+	if server == nil || !server.HasPermission(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 	if server.GetTaskStream() == nil {
 		return nil, singleton.Localizer.ErrorT("server not found or not connected")
 	}
 
-	if !server.HasPermission(c) {
-		return nil, singleton.Localizer.ErrorT("permission denied")
+	releaseControl, controlErr := beginServerControl(c, server.ID)
+	if controlErr != nil {
+		return nil, controlErr
 	}
+	defer releaseControl()
 
 	streamId, err := uuid.GenerateUUID()
 	if err != nil {
@@ -83,10 +92,16 @@ func createFM(c *gin.Context) (*model.CreateFMResponse, error) {
 		return nil, err
 	}
 
+	// 浏览器一直不连上来的话，这条流不能永远占着配额（见 CloseStreamUnlessUserConnects）。
+	rpc.NezhaHandlerSingleton.CloseStreamUnlessUserConnects(streamId, unattachedStreamTimeout)
+
 	return &model.CreateFMResponse{
 		SessionID: streamId,
 	}, nil
 }
+
+// unattachedStreamTimeout 是终端、文件会话创建后等待浏览器 WebSocket 连上来的最长时间。
+const unattachedStreamTimeout = time.Minute
 
 // Start FM stream
 // @Summary Start FM stream
@@ -114,7 +129,12 @@ func fmStream(c *gin.Context) (any, error) {
 	}
 	limitFileManagerWebSocketInput(wsConn)
 	conn := websocketx.NewConn(wsConn)
-	pingTransport := newWebsocketPingTransport(conn, wsConn.Close)
+	// Ending the session must detach the stream too: closing only the
+	// WebSocket does not end a relay that is blocked writing to an agent
+	// that stopped reading, and the deferred CloseStream waits for that relay.
+	pingTransport := newWebsocketPingTransport(conn, func() error {
+		return errors.Join(wsConn.Close(), rpc.NezhaHandlerSingleton.CloseStream(streamId))
+	})
 	stopPing := startWebsocketPingTicker(c.Request.Context(), time.Second*10, pingTransport)
 
 	deregisterPAT := registerPATConnection(c, func() { _ = pingTransport.Close() })
